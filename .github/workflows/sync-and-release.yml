@@ -1,0 +1,191 @@
+name: Sync and release core
+
+on:
+  schedule:
+    # GitHub cron 使用 UTC;每天北京时间 09:35、15:35、21:35、03:35 检查。
+    - cron: "35 1,7,13,19 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "指定 sing-box 版本(留空则取上游最新);例如 1.14.0-beta.4"
+        required: false
+        type: string
+      force:
+        description: "即使该版本已发布也重新构建"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Resolve target version
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_VERSION" ]]; then
+            version="${INPUT_VERSION#v}"
+          else
+            # 上游 beta 也要跟,所以取最新的非草稿 Release 而不是 /releases/latest
+            # (后者只返回正式版)。
+            tag="$(gh api 'repos/SagerNet/sing-box/releases?per_page=20' \
+              --jq '[.[] | select(.draft == false)][0].tag_name')"
+            version="${tag#v}"
+          fi
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "目标 sing-box 版本：$version"
+
+      - name: Check existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+          FORCE: ${{ inputs.force || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="sing-box-${VERSION}-merlin-linux-arm64.tar.gz"
+          assets="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[].assets[].name')"
+          needed=true
+          if printf '%s\n' "$assets" | grep -Fqx "$asset" &&
+             printf '%s\n' "$assets" | grep -Fqx "$asset.sha256"; then
+            needed=false
+          fi
+          if [[ "$FORCE" == "true" ]]; then
+            needed=true
+            echo "force=true，强制重新构建"
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+          echo "$asset 需要构建：$needed"
+
+      - name: Cache sing-box source and build
+        if: steps.existing.outputs.needed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/singbox-core-mod
+            /tmp/singbox-core-cache
+          key: sing-box-core-${{ runner.os }}-${{ steps.target.outputs.version }}-${{ hashFiles('build-core.sh') }}
+
+      - name: Build static core
+        if: steps.existing.outputs.needed == 'true'
+        env:
+          SBM_CORE_VERSION: ${{ steps.target.outputs.version }}
+        run: ./build-core.sh
+
+      - name: Install QEMU
+        if: steps.existing.outputs.needed == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static file
+
+      # 冒烟测试盯的是这个仓库存在的理由:官方通用 ARM64 二进制是动态链接的,
+      # 梅林固件缺少 /lib/ld-linux-aarch64.so.1,拷上去直接 "not found"。
+      # 所以必须断言静态链接与 CGO disabled,并确认功能标签真的编进去了。
+      - name: Smoke test
+        if: steps.existing.outputs.needed == 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="dist/sing-box-$VERSION-merlin-arm64/sing-box"
+
+          file "$binary" | tee /tmp/file.txt
+          grep -q 'ARM aarch64' /tmp/file.txt
+          if ! grep -q 'statically linked' /tmp/file.txt; then
+            echo "::error::核心不是静态链接，梅林固件无法执行"
+            exit 1
+          fi
+
+          qemu-aarch64-static "$binary" version | tee /tmp/version.txt
+          grep -Fqx "sing-box version $VERSION" /tmp/version.txt
+          grep -q '^CGO: disabled$' /tmp/version.txt
+          for tag in with_gvisor with_clash_api with_quic with_utls with_grpc; do
+            if ! grep -q "^Tags:.*$tag" /tmp/version.txt; then
+              echo "::error::缺少构建标签 $tag"
+              exit 1
+            fi
+          done
+
+          # 能解析并校验一份配置,才说明二进制真的可用而不只是能打印版本号。
+          cat > /tmp/smoke.json <<'JSON'
+          {
+            "log": {"level": "warn"},
+            "inbounds": [
+              {"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 7890}
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+          }
+          JSON
+          qemu-aarch64-static "$binary" check -c /tmp/smoke.json
+          echo "冒烟测试通过"
+
+      - name: Package
+        if: steps.existing.outputs.needed == 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="dist/sing-box-${VERSION}-merlin-linux-arm64.tar.gz"
+          tar --owner=0 --group=0 -czf "$archive" \
+            -C "dist/sing-box-$VERSION-merlin-arm64" sing-box
+          (cd dist && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+          ls -lh "$archive" "$archive.sha256"
+          cat "$archive.sha256"
+
+      - name: Publish release
+        if: steps.existing.outputs.needed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.target.outputs.version }}
+          name: sing-box ${{ steps.target.outputs.version }}
+          generate_release_notes: false
+          body: |
+            以 `CGO_ENABLED=0` 和梅林所需功能标签重新编译的 sing-box
+            v${{ steps.target.outputs.version }} ARM64 静态核心。
+
+            源码取自 SagerNet 官方发布的同名 tag，未做任何代码改动，差别只有构建参数。
+            官方通用 ARM64 二进制是动态链接的，依赖梅林固件没有的
+            `/lib/ld-linux-aarch64.so.1`，无法直接执行。
+
+            发布前已在 QEMU 下验证：静态链接、`CGO: disabled`、功能标签齐全、
+            `sing-box check` 能通过。
+
+            `singbox-merlin` 插件的“更新内核”和 Zashboard 的 `POST /upgrade`
+            下载的就是这里的资产。
+          files: |
+            dist/sing-box-*-merlin-linux-arm64.tar.gz
+            dist/sing-box-*-merlin-linux-arm64.tar.gz.sha256
+
+      - name: Nothing to do
+        if: steps.existing.outputs.needed != 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: echo "sing-box $VERSION 已发布，无需构建"
