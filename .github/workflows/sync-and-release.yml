@@ -1,9 +1,6 @@
 name: Sync and release core
 
 on:
-  schedule:
-    # GitHub cron 使用 UTC;每天北京时间 09:35、15:35、21:35、03:35 检查。
-    - cron: "35 1,7,13,19 * * *"
   workflow_dispatch:
     inputs:
       version:
